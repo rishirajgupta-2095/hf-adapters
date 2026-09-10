@@ -2768,6 +2768,8 @@ def load_model_common(
 
 
 def move_model_to_spyre(model, module, dtype: torch.dtype) -> None:
+    from hf_adapters.fp8_linear import prequantize_fp8_weights
+
     untie_embedding_and_lm_head(model)
     module.prepare_for_spyre(model)
     cpu_submodules = getattr(model, "_spyre_cpu_submodules", [])
@@ -2792,6 +2794,8 @@ def move_model_to_spyre(model, module, dtype: torch.dtype) -> None:
     if not hasattr(model, "hf_device_map"):
         model.hf_device_map = {"": DEVICE}
 
+    # No-op without FP8Linear. Last, so device placement is final.
+    prequantize_fp8_weights(model)
     print("Model on Spyre ready.")
 
 
