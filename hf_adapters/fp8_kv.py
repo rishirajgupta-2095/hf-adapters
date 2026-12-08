@@ -224,6 +224,7 @@ def _allocate_v_cache(n_rows, n_kv, head_dim, device):
         device_size=[n_rows, n_kv, sticks, eps],
         stride_map=[n_kv * head_dim, head_dim, eps, 1],
         device_dtype=get_device_dtype(FP8_DTYPE),
+        valid_elements={(0,): n_rows, (1,): n_kv, (2, 3): head_dim},
     )
     cache: torch.Tensor = torch.empty(  # type: ignore[call-overload]
         shape, device=torch.device(device), device_layout=stl, dtype=FP8_DTYPE
