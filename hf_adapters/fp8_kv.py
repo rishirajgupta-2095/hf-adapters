@@ -239,7 +239,7 @@ def _allocate_v_cache(n_rows, n_kv, head_dim, device):
 
 _K_SLICE_CHECK_BLOCKS = 8
 _K_SLICE_CHECK_START = 2
-_k_slice_factors: dict = {}
+_k_slice_factors: dict[tuple, int | None] = {}
 
 
 def k_slice_factor(n_kv: int, g: int, head_dim: int, device) -> int | None:
@@ -257,6 +257,10 @@ def k_slice_factor(n_kv: int, g: int, head_dim: int, device) -> int | None:
     Measured once per process and shape on a small K cache, so decode slices
     at ``b0 // factor`` today and at ``b0`` once torch-spyre is fixed. CPU: 1.
     ``$FP8_KV_K_SLICE_FACTOR`` (``1`` or ``2``) skips the measurement.
+
+    If the measurement itself fails (a torch-spyre that refuses to compile a
+    block-offset slice of a QFP8WT tensor, as main does since #6212), the
+    result is None and decode reads K whole: slower, never wrong.
     """
     raw = os.environ.get(K_SLICE_FACTOR_ENV, "").strip().lower()
     if raw not in ("", "auto"):
@@ -265,9 +269,26 @@ def k_slice_factor(n_kv: int, g: int, head_dim: int, device) -> int | None:
         return int(raw)
     if torch.device(device).type != "spyre":
         return 1
+    return _cached_k_slice_factor(n_kv, g, head_dim, device)
+
+
+def _cached_k_slice_factor(n_kv, g, head_dim, device) -> int | None:
+    """``_measure_k_slice_factor`` once per shape; None if it raises."""
     key = (n_kv, g, head_dim, str(device))
     if key not in _k_slice_factors:
-        _k_slice_factors[key] = _measure_k_slice_factor(n_kv, g, head_dim, device)
+        try:
+            factor = _measure_k_slice_factor(n_kv, g, head_dim, device)
+        # Any failure (compile refusal, runtime error) falls back to reading K whole.
+        except Exception as e:  # noqa: BLE001
+            msg = str(e).splitlines()
+            logger.warning(
+                "FP8 KV cache: could not measure the K cache slice offset "
+                "(%s: %s); decode reads K whole",
+                type(e).__name__,
+                msg[0] if msg else "",
+            )
+            factor = None
+        _k_slice_factors[key] = factor
     return _k_slice_factors[key]
 
 

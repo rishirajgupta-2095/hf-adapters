@@ -28,6 +28,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from hf_adapters import fp8_kv
 from hf_adapters.fp8_kv import (
     KV_BLOCK,
     _sliced_reads,
@@ -319,6 +320,23 @@ def test_k_slice_factor(monkeypatch):
     monkeypatch.setenv("FP8_KV_K_SLICE_FACTOR", "3")
     with pytest.raises(ValueError):
         k_slice_factor(8, 4, 128, "cpu")
+
+
+def test_k_slice_factor_falls_back_when_the_check_fails(monkeypatch):
+    """A torch-spyre that refuses to compile the slice check (main since #6212
+    raises Unsupported for block offsets) gives None, so decode reads K whole;
+    the result is cached, so the check runs once per shape."""
+    calls = []
+
+    def refuse(*args):
+        calls.append(args)
+        raise RuntimeError("Unsupported: QFP8WT slice offset\nmore detail")
+
+    monkeypatch.setattr(fp8_kv, "_k_slice_factors", {})
+    monkeypatch.setattr(fp8_kv, "_measure_k_slice_factor", refuse)
+    assert fp8_kv._cached_k_slice_factor(8, 4, 128, "spyre") is None
+    assert fp8_kv._cached_k_slice_factor(8, 4, 128, "spyre") is None
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("k_factor", [None, 2])
