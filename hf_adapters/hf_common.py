@@ -3612,6 +3612,10 @@ def generate(
     if streamer is not None:
         streamer.end()
 
+    if timing:
+        # Seconds per generated token (the first one includes prefill), for
+        # callers that report them (scripts/run_fp8_granite_spyre.py).
+        model._spyre_token_times = list(times_list)
     if timing and times_list:
         print(f"\nFirst-token latency: {times_list[0] * 1000:.3f} ms")
         if len(times_list) > 1:

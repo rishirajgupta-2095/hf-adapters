@@ -20,6 +20,13 @@ Usage::
     python scripts/run_fp8_granite_spyre.py --prompt "Hello" --max-new-tokens 16
     python scripts/run_fp8_granite_spyre.py --prompt-tokens 32768 --max-new-tokens 20
 
+Timing: one ``TIMING`` line per generate call and one for the load, so
+``grep TIMING`` gives every number. ``prefill_ms`` is the first token's latency
+(prefill plus one sampling step); the first call also compiles every graph, so
+``--repeat 2`` adds a warm call whose ``prefill_ms`` is the prefill itself.
+``decode_ms`` is the median of the tokens after the second (the second token
+compiles the decode graph on the first call).
+
 ``--prompt-tokens N`` makes a synthetic prompt of exactly N tokens, built as in
 ``scripts/profile_e2e_spyre.py``: the chat-formatted prompt followed by its own
 tokens repeated, then truncated. For long-context timing only; the output is
@@ -64,6 +71,25 @@ def build_inputs(
     return {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}
 
 
+def timing_line(
+    run: int, repeat: int, n_prompt: int, token_s: list[float], generate_s: float
+) -> str:
+    """One grep-able summary of a generate call; token times in seconds."""
+    ms = [t * 1000 for t in token_s]
+    steady = sorted(ms[2:])
+    fields = [
+        f"TIMING run={run}/{repeat}",
+        "cold" if run == 1 else "warm",
+        f"prompt={n_prompt}",
+        f"prefill_ms={ms[0]:.1f}" if ms else "prefill_ms=NA",
+        f"second_token_ms={ms[1]:.1f}" if len(ms) > 1 else "second_token_ms=NA",
+        f"decode_ms={steady[len(steady) // 2]:.1f}" if steady else "decode_ms=NA",
+        f"tokens={len(ms)}",
+        f"generate_s={generate_s:.1f}",
+    ]
+    return " ".join(fields)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", default=DEFAULT_MODEL)
@@ -81,13 +107,23 @@ def main() -> int:
         default=None,
         help="Synthetic prompt of exactly this many tokens (long-context timing).",
     )
+    parser.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="Generate this many times; calls after the first are warm (no compile).",
+    )
     args = parser.parse_args()
     if args.prompt_tokens is not None and args.prompt_tokens <= 0:
         parser.error("--prompt-tokens must be positive")
+    if args.repeat <= 0:
+        parser.error("--repeat must be positive")
 
     t0 = time.time()
     model = AutoSpyreModelForCausalLM.from_pretrained(args.model)
-    print(f"Load time: {time.time() - t0:.1f}s")
+    load_s = time.time() - t0
+    print(f"Load time: {load_s:.1f}s")
+    print(f"TIMING load_s={load_s:.1f}")
 
     status = fp8_status(model)
     print(f"FP8 status: {status}")
@@ -106,16 +142,28 @@ def main() -> int:
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     encoded = build_inputs(tokenizer, args.prompt, args.prompt_tokens)
-    print(f"Prompt tokens: {encoded['input_ids'].shape[1]}")
-    t0 = time.time()
-    sequences = model.generate(
-        **encoded,
-        max_new_tokens=args.max_new_tokens,
-        min_new_tokens=args.min_new_tokens,
-        do_sample=False,
-        timing=True,
-    )
-    print(f"Generate time: {time.time() - t0:.1f}s")
+    n_prompt = encoded["input_ids"].shape[1]
+    print(f"Prompt tokens: {n_prompt}")
+    for run in range(1, args.repeat + 1):
+        t0 = time.time()
+        sequences = model.generate(
+            **encoded,
+            max_new_tokens=args.max_new_tokens,
+            min_new_tokens=args.min_new_tokens,
+            do_sample=False,
+            timing=True,
+        )
+        generate_s = time.time() - t0
+        print(f"Generate time: {generate_s:.1f}s")
+        print(
+            timing_line(
+                run,
+                args.repeat,
+                n_prompt,
+                getattr(model, "_spyre_token_times", []),
+                generate_s,
+            )
+        )
 
     new_tokens = sequences[0, encoded["input_ids"].shape[1] :]
     stopped = new_tokens.numel() < args.max_new_tokens
