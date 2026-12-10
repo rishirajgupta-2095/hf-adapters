@@ -145,8 +145,9 @@ def prepare_for_spyre(model):
     # (``_spyre_prefill_full_cache``); its static scales keep chunks consistent.
     chunk = _SDPA_MAX_SEQUENCE_TILE_SIZE
     if getattr(model, "_spyre_fp8_kv_cache", False):
-        # TODO: drop once prefill attention walks the K blocks with an online
-        # softmax; see fp8_kv.prefill_chunk_size for why long prompts need it.
+        # $FP8_KV_PREFILL_CHUNK overrides it. One sequence needs no smaller
+        # chunk for long prompts (prefill works on groups of K blocks); see
+        # fp8_kv.prefill_chunk_size for when it still does.
         chunk = prefill_chunk_size(chunk)
         print(f"FP8: prefill chunk {chunk} with the FP8 KV cache")
     model._spyre_prefill_chunk_size = chunk

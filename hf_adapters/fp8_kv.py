@@ -65,9 +65,11 @@ against 8 KV heads. Instead of repeating K and V four times over (FMS's
 the row dim: ``[B, 32, L, Dh] -> [B, 8, 4L, Dh]``. Exact, because those heads
 all multiply the same K, and a single reshape since the heads are KV-major. The
 folded Q is then repeated over the ``NB`` blocks so one ``scaled_bmm`` scores
-every block, and softmax runs over all ``M`` positions at once. Decode
-(B == 1) then takes the softmax and A·V a group of blocks at a time and
-combines the groups with an online softmax (``_decode_in_groups``).
+every block, and softmax runs over all ``M`` positions at once. With one
+sequence (B == 1), decode, and prefill once a chunk's scores outgrow one group,
+instead take Q·Kᵀ, the softmax and A·V a group of blocks at a time, reading
+the caches through slices, and combine the groups with an online softmax
+(``_decode_in_groups``, ``_prefill_in_groups``).
 
 Nothing here is imported by ``hf_common`` at module load: ``hf_common`` must
 not import from its own package. ``attach_fp8_kv`` hands these functions to the
@@ -90,6 +92,7 @@ KV_BLOCK = 64  # positions per K block: the N extent of one QFP8WT stick
 DEFAULT_SCALE = 1.0  # static Q/K/V scale when the checkpoint ships none
 PREFILL_CHUNK_ENV = "FP8_KV_PREFILL_CHUNK"
 DECODE_GROUP_ENV = "FP8_KV_DECODE_GROUP"
+PREFILL_GROUP_ENV = "FP8_KV_PREFILL_GROUP"
 # Debugging: which caches split decode reads per group (see _sliced_reads).
 DECODE_SLICE_ENV = "FP8_KV_DECODE_SLICE"
 # Override for the measured K slice offset factor (see k_slice_factor).
@@ -98,6 +101,10 @@ K_SLICE_FACTOR_ENV = "FP8_KV_K_SLICE_FACTOR"
 # smaller (see decode_group_blocks): 1 MiB, under the 1,625,344 B per-core LX
 # budget torch-spyre plans against.
 DECODE_GROUP_SCORE_BYTES = 1 << 20
+# Prefill works on groups of K blocks whose score tensor stays this size or
+# smaller (see prefill_group_blocks): half of the 256 MiB per-core span
+# torch-spyre allows one tensor.
+PREFILL_GROUP_SCORE_BYTES = 128 << 20
 SCALE_DTYPE = torch.float16  # dequantize_fp8_with_scale requires an fp16 scale
 STAGING_DTYPE = torch.float16  # FP8Linear outputs fp16
 
@@ -113,12 +120,16 @@ MASK_FLOOR = -1.0e4
 def prefill_chunk_size(default: int) -> int:
     """Prefill chunk size with the FP8 KV cache: ``$FP8_KV_PREFILL_CHUNK`` or ``default``.
 
-    Each prefill chunk scores its queries against every K block of the cache in
-    one ``scaled_bmm``, so the score tensor ``[NB, n_kv, g * chunk, 64]`` grows
+    With one sequence (B == 1), prefill attention works on groups of K blocks
+    (``_prefill_in_groups``), so the chunk does not depend on the cache length.
+
+    Otherwise (B > 1, or a torch-spyre that cannot slice the K cache; see
+    ``k_slice_factor``) each chunk scores its queries against every K block in
+    one ``scaled_bmm``, and the score tensor ``[NB, n_kv, g * chunk, 64]`` grows
     with cache length times chunk size. Spyre caps one tensor's per-core span at
     256 MB, which Granite 3.3 8B (n_kv 8, g 4, fp16 scores) exceeds at chunk 512
-    from an 8K prompt on (136 blocks: 272 MB). Until prefill attention walks the
-    blocks with an online softmax, a smaller chunk keeps it under the limit:
+    from an 8K prompt on (136 blocks: 272 MB). There a smaller chunk keeps it
+    under the limit:
 
         prompt   K blocks   largest chunk that fits
         4K        72        512
@@ -155,16 +166,38 @@ def decode_group_blocks(n_kv: int, g: int) -> int:
     and combining them with an online softmax keeps every group's scores small
     at any cache length. Granite: 256 blocks per group (1 MiB).
     """
-    raw = os.environ.get(DECODE_GROUP_ENV)
-    if raw is not None and raw.strip() != "":
-        try:
-            group = int(raw)
-        except ValueError:
-            raise ValueError(f"{DECODE_GROUP_ENV}={raw!r} is not an integer") from None
-        if group <= 0:
-            raise ValueError(f"{DECODE_GROUP_ENV}={group} must be positive")
+    group = _positive_int_env(DECODE_GROUP_ENV)
+    if group is not None:
         return group
     return max(1, DECODE_GROUP_SCORE_BYTES // (n_kv * g * KV_BLOCK * 2))
+
+
+def prefill_group_blocks(n_kv: int, g: int, length: int) -> int:
+    """K blocks per prefill group for a chunk of ``length`` queries:
+    ``$FP8_KV_PREFILL_GROUP``, else what keeps one group's scores
+    ``[G, n_kv, g * length, 64]`` (fp16) within ``PREFILL_GROUP_SCORE_BYTES``.
+
+    Granite 3.3 8B (n_kv 8, g 4) at chunk 512: 64 blocks (4096 positions) per
+    group, 128 MiB of scores.
+    """
+    group = _positive_int_env(PREFILL_GROUP_ENV)
+    if group is not None:
+        return group
+    return max(1, PREFILL_GROUP_SCORE_BYTES // (n_kv * g * length * KV_BLOCK * 2))
+
+
+def _positive_int_env(name: str) -> int | None:
+    """``$name`` as a positive int, or None when unset or empty."""
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} is not an integer") from None
+    if value <= 0:
+        raise ValueError(f"{name}={value} must be positive")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -409,10 +442,18 @@ def attach_fp8_kv(model, shapes, batch_size, device, n_blocks=None) -> int:
 
     Sets the layer's static scales (``_fp8_scales`` as floats for Q and the
     score rescale; ``_k_scale`` / ``_v_scale`` as fp16 tensors for the K/V
-    quantize and the V dequantize), a zeroed K staging block, and
-    ``_fp8_split_decode``: True when decode (B == 1) needs more than one group of
-    K blocks, so the block splits its graph between the store and attention and
-    decode reads the caches per group. Returns the number of modules wired up.
+    quantize and the V dequantize), a zeroed K staging block, and what decides
+    whether attention works on groups of K blocks:
+
+    * ``_fp8_split_decode``: True when decode (B == 1) needs more than one group
+      of K blocks; decode then reads the caches per group.
+    * ``_fp8_kv_dims``: ``(n_kv, g, NB)`` with one sequence, else None; prefill
+      works on groups when the chunk's scores would exceed one group
+      (``_prefill_group``).
+    * ``_fp8_splits_graph``: ``splits_graph``, which the block asks at trace time
+      whether to end its graph between the store and attention.
+
+    Returns the number of modules wired up.
     """
     attns = [
         attn
@@ -432,15 +473,28 @@ def attach_fp8_kv(model, shapes, batch_size, device, n_blocks=None) -> int:
             (KV_BLOCK, batch_size, n_kv, hd), dtype=STAGING_DTYPE, device=device
         )
         g = attn.q_proj.out_features // attn.head_dim // n_kv
-        attn._fp8_split_decode = (
-            batch_size == 1
-            and n_blocks is not None
-            and n_blocks > decode_group_blocks(n_kv, g)
-        )
-        # Only split decode slices K; see k_slice_factor.
+        # Grouped attention needs one sequence (B == 1).
+        seq_blocks = n_blocks if batch_size == 1 else None
+        attn._fp8_kv_dims = None if seq_blocks is None else (n_kv, g, seq_blocks)
+        attn._fp8_split_decode = False
+        splits_prefill = False
+        if seq_blocks is not None:
+            attn._fp8_split_decode = seq_blocks > decode_group_blocks(n_kv, g)
+            # Groups are smallest for the longest chunk; unchunked, the prompt
+            # can be as long as the cache.
+            cache_len = seq_blocks * KV_BLOCK
+            chunk = getattr(model, "_spyre_prefill_chunk_size", None)
+            longest = min(chunk or cache_len, cache_len)
+            splits_prefill = seq_blocks > prefill_group_blocks(n_kv, g, longest)
+        # Only grouped attention slices K; see k_slice_factor. Unmeasured, the
+        # factor is unknown (None): a prefill chunk longer than expected then
+        # reads K whole rather than trust an unchecked slice.
         attn._k_slice_factor = (
-            k_slice_factor(n_kv, g, hd, device) if attn._fp8_split_decode else 1
+            k_slice_factor(n_kv, g, hd, device)
+            if attn._fp8_split_decode or splits_prefill
+            else None
         )
+        attn._fp8_splits_graph = splits_graph
         attn._fp8_store = store_fp8_kv
         attn._fp8_attention = fp8_attention
     return len(attns)
@@ -630,6 +684,12 @@ def fp8_attention(attn, q, key_cache, value_cache, attn_mask):
 
     if B == 1 and L == 1:
         return _decode_in_groups(attn, q_fp8, key_cache, value_cache, attn_mask, n_q)
+    if B == 1:
+        group = _prefill_group(attn, n_kv, n_q // n_kv, L, n_blocks)
+        if group is not None:
+            return _prefill_in_groups(
+                attn, q_fp8, key_cache, value_cache, attn_mask, n_q, L, group
+            )
 
     # One copy per K block: [B*NB, n_kv, g*L, Dh].
     if B == 1:
@@ -659,6 +719,97 @@ def fp8_attention(attn, q, key_cache, value_cache, attn_mask):
     v = v.reshape(B, M, n_kv, -1).permute(0, 2, 1, 3)  # [B, n_kv, M, Dh]
     out = torch.matmul(probs.reshape(B, n_kv, gL, M), v)  # DL16
     return out.reshape(B, n_q, L, -1)
+
+
+def _prefill_group(attn, n_kv: int, g: int, length: int, n_blocks: int) -> int | None:
+    """K blocks per group for a prefill chunk of ``length`` queries, or None
+    to score every block in one tensor (``fp8_attention``).
+
+    Groups need one sequence (``_fp8_kv_dims`` set), a cache longer than one
+    group, and K slices whose start is known (``_k_slice_factor``, which must
+    divide the group). Decided from plain attributes and static shapes, so at
+    trace time; ``splits_graph`` asks the same question to end the graph.
+    """
+    dims = getattr(attn, "_fp8_kv_dims", None)
+    if dims is None or length <= 1:
+        return None
+    group = prefill_group_blocks(n_kv, g, length)
+    k_factor = getattr(attn, "_k_slice_factor", None)
+    if n_blocks <= group or k_factor is None or group % k_factor:
+        return None
+    return group
+
+
+def splits_graph(attn, length: int) -> bool:
+    """True if attention on ``length`` queries reads the caches in groups, so
+    the block must end its graph between the store and attention
+    (``hf_common._fp8_kv_graph_break``): in the graph that writes the caches,
+    slices of them read the pre-store contents on Spyre."""
+    if length == 1:
+        return bool(getattr(attn, "_fp8_split_decode", False))
+    dims = getattr(attn, "_fp8_kv_dims", None)
+    if dims is None:
+        return False
+    n_kv, g, n_blocks = dims
+    return _prefill_group(attn, n_kv, g, length, n_blocks) is not None
+
+
+def _combine_parts(parts):
+    """Online softmax: combine per-group ``(max, sum, output)`` into
+    ``sum o_g * exp(m_g - m) / sum l_g * exp(m_g - m)`` with ``m = max m_g``."""
+    m_all = parts[0][0]
+    for m_g, _, _ in parts[1:]:
+        m_all = torch.maximum(m_all, m_g)
+    l_all = o_all = None
+    for m_g, l_g, o_g in parts:
+        w = torch.exp(m_g - m_all)  # 1 for a group holding the overall max
+        l_all = l_g * w if l_all is None else l_all + l_g * w
+        o_all = o_g * w if o_all is None else o_all + o_g * w
+    return o_all / l_all
+
+
+def _prefill_in_groups(attn, q_fp8, kc, vc, attn_mask, n_q, length, group):
+    """Prefill (B == 1) attention a group of K blocks at a time, online softmax.
+
+    ``q_fp8`` ``[1, n_kv, g*L, Dh]`` (QFP8CH, folded); caches as in the module
+    docstring, read through slices ``x[b0:b1]`` (the block ended its graph
+    after the store: ``splits_graph``); ``attn_mask`` ``[1, 1 or n_q, L, M]``.
+    Returns ``[1, n_q, L, Dh]``.
+
+    The same math as the one-tensor path in ``fp8_attention``, on ``group``
+    blocks at a time: each group's scores are put back into positions
+    ``[1, n_q, L, nb*64]``, masked, and reduced to ``(max, sum, A·V)``; the
+    groups are combined as in decode (``_combine_parts``). No tensor spans the
+    cache, so the chunk size no longer depends on the cache length. Groups past
+    the chunk are fully masked: their weight comes out exactly 0.
+    """
+    _, n_kv, gL, Dh = q_fp8.shape
+    n_blocks = kc.shape[0]
+    q_s, k_s, _v_s = attn._fp8_scales
+    scale = q_s * k_s * attn.scaling
+    k_factor = attn._k_slice_factor
+    parts = []
+    for b0 in range(0, n_blocks, group):
+        b1 = min(b0 + group, n_blocks)
+        nb, c0, c1 = b1 - b0, b0 * KV_BLOCK, b1 * KV_BLOCK
+        k0 = b0 // k_factor
+        raw = _scaled_bmm(  # [nb, n_kv, g*L, 64]
+            q_fp8.expand(nb, n_kv, gL, Dh), kc[k0 : k0 + nb], out_dtype=torch.float16
+        )
+        s = (raw * scale).to(torch.float16)
+        # Blocks back into positions; heads are KV-major, so (kv, g) -> q head.
+        s = s.reshape(1, nb, n_kv, gL, KV_BLOCK).permute(0, 2, 3, 1, 4)
+        s = s.reshape(1, n_q, length, nb * KV_BLOCK)
+        if attn_mask is not None:
+            s = s + attn_mask[..., c0:c1].clamp(min=MASK_FLOOR)
+        s = s.reshape(1, n_kv, gL, nb * KV_BLOCK)
+        m = s.amax(dim=-1, keepdim=True)  # [1, n_kv, g*L, 1]
+        e = torch.exp(s - m)
+        l_sum = e.sum(dim=-1, keepdim=True)
+        v = _dequantize(vc[c0:c1], attn._v_scale)  # fp16 [nb*64, n_kv, Dh]
+        v = v.reshape(1, nb * KV_BLOCK, n_kv, -1).permute(0, 2, 1, 3)
+        parts.append((m, l_sum, torch.matmul(e, v)))  # o: [1, n_kv, g*L, Dh]
+    return _combine_parts(parts).reshape(1, n_q, length, -1)
 
 
 def _group_part(s, v_rows, nb, n_kv):
@@ -761,7 +912,7 @@ def _decode_in_groups(attn, q_fp8, key_cache, value_cache, attn_mask, n_q):
     How a group reads the caches depends on ``attn._fp8_split_decode``:
 
     * True (more than one group): the block ended its graph after the store
-      (``hf_common._fp8_decode_graph_break``), so the caches are inputs this
+      (``hf_common._fp8_kv_graph_break``), so the caches are inputs this
       graph does not write, and every step, Q·Kᵀ and the V dequantize
       included, runs on per-group slices of them. No tensor spans the cache.
     * False: the store wrote the caches earlier in this same graph, where a
@@ -795,15 +946,7 @@ def _decode_in_groups(attn, q_fp8, key_cache, value_cache, attn_mask, n_q):
         k_factor or 1,
     )
 
-    m_all = parts[0][0]
-    for m_g, _, _ in parts[1:]:
-        m_all = torch.maximum(m_all, m_g)
-    l_all = o_all = None
-    for m_g, l_g, o_g in parts:
-        w = torch.exp(m_g - m_all)  # 1 for a group holding the overall max
-        l_all = l_g * w if l_all is None else l_all + l_g * w
-        o_all = o_g * w if o_all is None else o_all + o_g * w
-    return (o_all / l_all).reshape(1, n_q, 1, -1)
+    return _combine_parts(parts).reshape(1, n_q, 1, -1)
 
 
 # ---------------------------------------------------------------------------

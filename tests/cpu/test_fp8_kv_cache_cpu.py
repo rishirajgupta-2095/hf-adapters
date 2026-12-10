@@ -40,6 +40,8 @@ from hf_adapters.fp8_kv import (
     fp8_qk_attention,
     k_slice_factor,
     prefill_chunk_size,
+    prefill_group_blocks,
+    splits_graph,
     store_fp8_kv,
 )
 
@@ -418,3 +420,78 @@ def test_grouped_decode_matches_one_group(monkeypatch, group, split, slice_env):
     for pos, (one, grouped) in enumerate(zip(outs["1000"], outs[group]), start=pre):
         torch.testing.assert_close(grouped.float(), one.float(), rtol=2e-3, atol=2e-3)
         assert _cos(grouped, _ref(q[:, :, pos : pos + 1], k, v, pos, m)) > 0.995
+
+
+def test_prefill_group_blocks_default_and_env(monkeypatch):
+    """Default group keeps one group's scores at 128 MiB; the env var overrides."""
+    monkeypatch.delenv("FP8_KV_PREFILL_GROUP", raising=False)
+    assert prefill_group_blocks(8, 4, 512) == 64  # Granite 3.3 8B, chunk 512
+    assert prefill_group_blocks(8, 4, 64) == 512
+    monkeypatch.setenv("FP8_KV_PREFILL_GROUP", "3")
+    assert prefill_group_blocks(8, 4, 512) == 3
+    for bad in ("0", "-2", "x"):
+        monkeypatch.setenv("FP8_KV_PREFILL_GROUP", bad)
+        with pytest.raises(ValueError):
+            prefill_group_blocks(8, 4, 512)
+
+
+def _grouped_state(b, m, group, k_factor=1):
+    """``_state`` with grouped prefill on (one sequence) when ``group`` is set."""
+    attn, kc, vc = _state(b, m)
+    attn._fp8_kv_dims = None if group is None else (N_KV, N_Q // N_KV, m // KV_BLOCK)
+    attn._k_slice_factor = k_factor
+    attn._fp8_split_decode = False
+    return attn, kc, vc
+
+
+@pytest.mark.parametrize("group", ["1", "3", "5"])
+def test_grouped_prefill_matches_one_tensor(monkeypatch, group):
+    """Chunked prefill over groups of K blocks (online softmax, uneven last
+    group, groups past the chunk fully masked) gives the same output as one
+    score tensor over the whole cache, and tracks fp32."""
+    length, chunk, m = 384, 128, 512  # 8 K blocks
+    q, k, v = _qkv(1, length, seed=31)
+    monkeypatch.setenv("FP8_KV_PREFILL_GROUP", group)
+    outs = {}
+    for name, g in (("one", None), ("grouped", group)):
+        attn, kc, vc = _grouped_state(1, m, g)
+        assert splits_graph(attn, chunk) is (g is not None)
+        got = []
+        for start in range(0, length, chunk):
+            sl = slice(start, start + chunk)
+            idx = fp8_cache_index(1, m, start, chunk)
+            store_fp8_kv(attn, k[:, :, sl], v[:, :, sl], kc, vc, idx)
+            got.append(fp8_attention(attn, q[:, :, sl], kc, vc, _mask(start, chunk, m)))
+        outs[name] = got
+    for start, one, grouped in zip(
+        range(0, length, chunk), outs["one"], outs["grouped"]
+    ):
+        assert torch.isfinite(grouped).all(), start
+        torch.testing.assert_close(grouped.float(), one.float(), rtol=2e-3, atol=2e-3)
+        sl = slice(start, start + chunk)
+        assert _cos(grouped, _ref(q[:, :, sl], k, v, start, m)) > 0.995, start
+
+
+def test_prefill_groups_only_when_slices_are_usable(monkeypatch):
+    """Prefill works on groups only with one sequence, a cache longer than one
+    group, and a known K slice factor dividing the group; splits_graph agrees,
+    and decode keeps its own switch."""
+    g, nb = N_Q // N_KV, 8
+    cases = [
+        (2, 1, True),  # one sequence, slices correct
+        (2, 2, True),  # slices at twice their offset: groups of 2 still divide
+        (2, None, False),  # unknown factor: K read whole
+        (3, 2, False),  # odd group start cannot be divided by 2
+        (8, 1, False),  # one group covers the cache
+    ]
+    for group, k_factor, want in cases:
+        monkeypatch.setenv("FP8_KV_PREFILL_GROUP", str(group))
+        attn, _, _ = _grouped_state(1, nb * KV_BLOCK, group, k_factor)
+        got = fp8_kv._prefill_group(attn, N_KV, g, 128, nb)
+        assert (got is not None) is want, (group, k_factor)
+        assert splits_graph(attn, 128) is want, (group, k_factor)
+    attn, _, _ = _grouped_state(2, nb * KV_BLOCK, None)  # B > 1: never grouped
+    assert fp8_kv._prefill_group(attn, N_KV, g, 128, nb) is None
+    assert splits_graph(attn, 128) is False
+    attn._fp8_split_decode = True  # decode (L == 1) follows its own switch
+    assert splits_graph(attn, 1) is True
